@@ -1,0 +1,4 @@
+# UTF-8，每行一个完整的相对路径。可与旧字典一起导入。
+# 下列为路径格式示例，只有与当前 packageindex 哈希匹配时才会采用。
+ui/background/translate/jp_e00103.dds
+cutscene/cs001_season3_ev01.txt

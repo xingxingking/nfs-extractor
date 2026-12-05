@@ -1,0 +1,154 @@
+import contextlib
+import io
+import json
+import struct
+import sys
+import tempfile
+import unittest
+import zlib
+from pathlib import Path
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import core
+
+
+class ExtractionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        self.source=self.root/'client'
+        self.source.mkdir()
+        self.plan=self.root/'plan'
+        self.output=self.root/'output'
+        self.name='ui/test_known.txt'
+        # Force the first compressed payload to an exact 16-byte boundary.
+        self.payload=next(bytes(range(n)) for n in range(1,250) if len(zlib.compress(bytes(range(n))))%16==0)
+        self.other=b'DDS '+b'unknown texture content'
+        self.make_source([(self.name,self.payload,True),('ui/test_unknown.dds',self.other,True),('ui/test_old.txt',b'history',False)])
+        self.dictionary=self.root/'names.json'
+        core.dump(self.dictionary,{f'{core.nfs.path_key(self.name):016x}':{'dir':'ui','name':'test_known.txt'}})
+
+    def make_source(self,resources):
+        buckets={}
+        entries=[]
+        for name,payload,current in resources:
+            key=core.nfs.path_key(name)
+            group=f'{core.nfs.name_hash(name.rsplit("/",1)[-1][:4],32):08x}'
+            container=buckets.setdefault(group,bytearray())
+            offset=len(container)
+            compressed=zlib.compress(payload)
+            checksum=zlib.crc32(payload)
+            low=key&0xffffffff
+            container.extend(struct.pack('<QII',key,checksum,len(compressed)^low)+compressed)
+            next_offset=(len(container)+16)&~15
+            container.extend(b'\0'*(next_offset-len(container)))
+            if current:entries.append(struct.pack('<QIIII',key,offset^low,len(payload)^low,checksum,123))
+        for group,payload in buckets.items():
+            path=self.source/'nfs'/group[0]/group
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_bytes(payload)
+        (self.source/'packageindex').write_bytes(struct.pack('<I',0x20190503)+b''.join(entries))
+
+    def build(self):
+        return core.build_plan(self.source,self.plan,[self.dictionary])
+
+    def test_scan_exact_alignment_and_historical_records(self):
+        summary=self.build()
+        self.assertEqual(summary['index_entries'],2)
+        self.assertEqual(summary['physical_records'],3)
+        self.assertEqual(summary['noncurrent_physical_records'],1)
+        self.assertEqual(summary['confirmed_names'],1)
+        core.extract(self.source,self.plan,self.output)
+        self.assertEqual((self.output/'named'/self.name).read_bytes(),self.payload)
+        self.assertEqual(core.verify(self.output)['checked_files'],2)
+
+    def test_tampering_detected_even_with_equal_size(self):
+        self.build()
+        core.extract(self.source,self.plan,self.output)
+        (self.output/'named'/self.name).write_bytes(b'x'*len(self.payload))
+        with self.assertRaisesRegex(ValueError,'校验失败'):
+            core.verify(self.output)
+
+    def test_changed_source_rejected_before_output(self):
+        self.build()
+        container=next((self.source/'nfs').glob('*/*'))
+        container.write_bytes(container.read_bytes()+b'x')
+        with self.assertRaisesRegex(ValueError,'已变化'):
+            core.extract(self.source,self.plan,self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_wrong_dictionary_hash_rejected(self):
+        core.dump(self.dictionary,{'0000000000000001':{'dir':'ui','name':'test_known.txt'}})
+        with self.assertRaisesRegex(ValueError,'字典哈希'):
+            self.build()
+
+    def test_no_overwrite_and_no_output_in_source(self):
+        with self.assertRaises(ValueError):
+            core.run(self.source,self.source/'output',[self.dictionary])
+        self.output.mkdir()
+        marker=self.output/'keep.txt'
+        marker.write_text('preserve')
+        with self.assertRaises(ValueError):core.run(self.source,self.output,[self.dictionary])
+        self.assertEqual(marker.read_text(),'preserve')
+
+    def test_localized_directory_recovery(self):
+        name='ui/background/translate/jp_e00103.dds'
+        key=core.nfs.path_key(name)
+        group=f'{core.nfs.name_hash("jp_e",32):08x}'
+        names=core.Names({key:(0,1,0,0)},{key:'nfs/'+group[0]+'/'+group})
+        names.offer('ui/background/e00103.dds','test')
+        names.expand()
+        self.assertEqual(names.found[key][0],name)
+
+    def test_dictionary_formats_and_unsafe_candidates(self):
+        index,locations,_=core.scan(self.source)
+        names=core.Names(index,locations)
+        names.offer('../ui/test_known.txt','unsafe')
+        names.offer('/ui/test_known.txt','unsafe')
+        self.assertFalse(names.found)
+        file=self.root/'GameDataFileList.txt'
+        file.write_text('1\nui/test_known.txt:metadata\n',encoding='utf-8')
+        self.assertEqual(list(core.candidates(file)),[(self.name,None)])
+
+    def test_forged_output_path_cannot_escape(self):
+        self.build()
+        core.extract(self.source,self.plan,self.output)
+        manifest=self.output/'manifest.jsonl'
+        rows=[json.loads(line) for line in manifest.read_text().splitlines()]
+        rows[0]['output']='../outside.txt'
+        manifest.write_text('\n'.join(json.dumps(r) for r in rows)+'\n')
+        with self.assertRaisesRegex(ValueError,'校验失败'):core.verify(self.output)
+
+    def test_automatic_discovery_from_program_and_nfs(self):
+        # No names are supplied: the client program names one resource, whose
+        # payload names another. Both must be recovered before extraction.
+        source=self.root/'auto-client'
+        source.mkdir()
+        self.source=source
+        first='data/test_config.ini'
+        second='ui/test_added.dds'
+        self.make_source([(first,b'texture='+second.encode(),True),(second,b'DDS auto resource',True)])
+        (source/'game.bin').write_bytes(b'program\0'+first.encode()+b'\0')
+        cache=self.root/'dictionaries'
+        summary=core.build_plan(source,self.plan,[],True,cache,True)
+        self.assertEqual(summary['confirmed_names'],2)
+        self.assertEqual(set((cache/'cache/confirmed-paths.txt').read_text().splitlines()),{first,second})
+        self.assertEqual(len(core.read_json(self.plan/'automatic-name-evidence.json')['confirmed_additions']),2)
+
+    def test_new_dictionary_is_detected_on_next_run(self):
+        directory=self.root/'dictionaries'
+        directory.mkdir()
+        before=core.dictionary_inputs([],directory)
+        fresh=directory/'new.txt'
+        fresh.write_text(self.name,encoding='utf-8')
+        after=core.dictionary_inputs([],directory)
+        self.assertNotIn(fresh,before)
+        self.assertIn(fresh,after)
+        core.update_dictionary(directory,{'ui/old.dds'})
+        core.update_dictionary(directory,{self.name})
+        self.assertEqual(set((directory/'cache/confirmed-paths.txt').read_text().splitlines()),{'ui/old.dds',self.name})
+
+
+if __name__=='__main__':
+    unittest.main()

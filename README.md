@@ -1,0 +1,129 @@
+# NFS 资源提取工具
+
+中文桌面界面与命令行工具。选择客户端后，软件自动加载基础字典、扫描程序和包内资源引用、补充经哈希确认的名称，再调用 [hxsy-impact-server 原版解包工具](https://github.com/xingxingking/hxsy-impact-server/blob/ceb6f9f386b9f0d0639a92b74ac7e21280341ae4/src/tools/nfs_unpack.py) 完成提取。用户无需自己寻找字典。
+
+## 功能
+
+- 不要求客户端具有 `FileListPC.txt`；直接扫描容器记录，按当前索引定位资源。
+- 附带 80,504 条已验证路径，每次解压前重新加载字典目录，自动读取新加入的字典。
+- 自动扫描 `game.bin` 等客户端程序、散文件和 NFS 中的配置、界面布局、场景、模型/动画引用，只将双哈希验证成功的名称写入累计字典。
+- 支持 JSON 名称字典、JSONL 提取清单、每行一个路径的 TXT、GameDataFileList 和文件列表 CSV。
+- 使用完整路径的 64 位哈希及文件名前四字符的容器哈希确认名称，冲突时报错。
+- 可扩展 `translate`、`en_`、`jp_` 和部分本地化编号候选；不能保证恢复所有名字。
+- 全量提取后逐文件回读大小和 SHA-256，生成机器可读清单和校验报告。
+- 拒绝覆盖已有结果；不修改客户端，不自动删除文件。
+
+## Windows 界面
+
+源码运行需要 Python 3.11 或更新版本以及 Tk（Windows 官方 Python 安装包通常自带），无需第三方运行依赖。
+
+双击 `Start.cmd`，或执行：
+
+```powershell
+python -X utf8 app.py gui
+```
+
+1. 选择包含 `packageindex` 和 `nfs` 的客户端目录。
+2. 选择结果保存位置，软件自动添加一个新的时间戳子目录。
+3. 保持默认勾选“解压前自动搜名并补充字典”，无需手动导入。
+4. 点击“开始提取并校验”。软件先扫描并补充字典，再提取资源和回读校验。
+
+字典默认保存在程序旁的 `dictionaries`。每次任务开始都会重新扫描该目录及子目录；新增确认路径累计保存为 `dictionaries/cache/confirmed-paths.txt`。可在界面选择其他可写目录，软件会记住该位置。基础字典始终自动加载。
+
+`NFSExtractor.exe` 无参数启动同一界面；带参数时可作为命令行工具。
+为保留命令行诊断，Windows 可执行版会附带控制台窗口。
+
+## 命令行
+
+```powershell
+# 一次执行扫描、名称恢复、提取、校验
+python -X utf8 app.py run --source 'D:\Games\ASTA' --output 'D:\Exports\ASTA-new'
+
+# 先查看名称恢复覆盖率；不写出资源内容
+python -X utf8 app.py plan --source 'D:\Games\ASTA' --plan 'D:\Exports\ASTA-plan'
+
+# 按已审核的计划提取，再单独校验
+python -X utf8 app.py extract --source 'D:\Games\ASTA' --plan 'D:\Exports\ASTA-plan' --output 'D:\Exports\ASTA-new'
+python -X utf8 app.py verify --output 'D:\Exports\ASTA-new'
+```
+
+`--dictionary-dir` 指定自动字典读写目录，`--names` 可重复添加额外字典。`--no-auto-discover` 可跳过耗时的程序/资源内容扫描，仍会自动加载现有字典。`run` 的计划目录自动为输出目录名加 `_plan`。`extract` 使用已有计划，不重新搜名，也不隐式执行回读；完整操作请用 `run`。
+名称字典只作为数据解析，不执行其中的代码。JSON 格式示例：
+
+```json
+{
+  "一个16位十六进制资源哈希": {"dir": "ui/background", "name": "example.dds"}
+}
+```
+
+也可以使用 JSON 字符串数组或 TXT：每行一个 `目录/文件名`。名称必须是安全的相对 ASCII 路径。
+哈希不保留大小写，确认后的路径统一输出为小写。
+
+## 字典来源、更新与补充
+
+基础字典的 80,151 个有效名称来自用户已有的 `recovered_dictionary.json` 和 `folder_name_dictionary.json`；另从本地客户端清单、包内资源引用及本地化命名规则补充了 353 个，经哈希验证共得到 80,504 条路径。仓库仅包含清理后的相对路径列表，使用 gzip 压缩；不包含游戏素材、用户路径或原始分析文件。
+
+客户端更新后仍可沿用旧字典。名称及目录未变的资源通常可以继续匹配；新客户端中不存在的条目会被忽略，新增或改名的资源需要补充候选。软件每次都会根据当前索引重新验证，不按旧字典强行命名。
+
+默认自动补充流程：
+
+1. 加载基础字典和上次累计字典，重新读取字典目录中的新文件。
+2. 扫描客户端文件列表、程序中的 ASCII/UTF-16 路径字符串、包内配置/布局/场景及模型引用。
+3. 验证完整路径和容器哈希，并尝试从文件名引用、本地化目录和编号规则恢复路径。
+4. 合并去重，将确认结果自动保存到 `cache/confirmed-paths.txt`，下次继续使用。每次任务的证据保存在计划目录中。
+
+如果你恰好有其他来源的字典，也支持手动补充（非必需）：
+
+1. 从新版客户端文件列表、配置、界面布局、场景脚本或程序资源引用中查找完整路径。
+2. 保存为 UTF-8 文本，每行一个 `目录/文件名`，例如 `ui/background/translate/jp_e00103.dds`。候选必须包含目录，不能只有文件名。
+3. 在界面点击“添加字典”，保留旧字典并加入新增文本；命令行可重复传入 `--names`。
+4. 可先执行 `plan`，检查 `summary.json` 的 `confirmed_names` 与 `unresolved_names`；只有通过哈希校验的候选才会确认。
+5. 选择新的输出目录提取。新的计划目录会导出合并去重后的 `confirmed-paths.txt`，下次只需导入这份清单。
+
+只有未知资源哈希或图片内容，通常无法直接得出原始文件名；图片含义可以提供搜索线索，但不能当作原名证据。自动补充从你选择的本地客户端取得线索，不执行客户端程序，也不联网抓取未知来源的字典。单个散文件超过 64 MiB 或包内文本候选超过 24 MiB 时跳过内容扫描；跨目录搜索超过 1,000 万个候选组合时保留直接路径匹配结果。此版本不对已有提取目录原地补名。
+
+## 输出
+
+```text
+ASTA-new/
+  named/                  # 已确认的相对目录和文件名
+  unknown/                # 尚未确认原名的完整资源内容，按哈希命名
+  manifest.jsonl          # 来源容器、偏移、长度、输出路径、SHA-256
+  summary.json            # 提取和名称覆盖率统计
+  readback-verification.json
+ASTA-new_plan/
+  manifest.jsonl
+  summary.json
+  confirmed-paths.txt     # 可再次导入的名称清单
+  unresolved-names.json
+  automatic-name-evidence.json # 自动搜名统计、成功条目和线索来源
+```
+
+`unknown` 不表示解压失败。索引保存哈希而非可直接读取的完整文件名；缺少匹配的名称清单或引用时，软件不会编造名字。
+只提取当前 `packageindex` 的有效记录，不将包内历史记录混入结果。
+执行中断后保留部分输出和清单。此版本不提供续传或自动清理；重新执行时选择新目录。
+
+## 本次 ASTA 资料与边界
+
+该流程在一次本地 ASTA 提取中处理了 80,527 个当前资源，80,504 个名称得到验证，23 个仍未确认；全量落盘 SHA-256 校验通过。
+这些数字是该样本和字典组合的结果，不是任意客户端的保证。新软件的检查记录见 `VALIDATION.md`。
+客户端版本是否适配某个服务端，与资源能否解压是两件事。
+
+仓库不包含游戏本体、解压素材、账号资料或本机路径。基础字典随软件提供，运行时新增字典和用户设置不提交到 Git。
+
+## 构建
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+产物：`dist/NFSExtractor/NFSExtractor.exe`，整个 `NFSExtractor` 文件夹需要一起分发。
+固定版本的 PyInstaller 只用于构建；源码版本只依赖 Python 标准库。上游原版文件及许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+
+## 开发检查
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+测试使用合成的小型 NFS 数据覆盖对齐、历史记录、名称恢复、冲突、输出路径和内容篡改，不需要游戏文件。
