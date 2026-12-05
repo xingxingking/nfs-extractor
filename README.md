@@ -1,10 +1,13 @@
 # NFS 资源提取工具
 
+当前版本：**1.1.0**。支持先浏览 NFS 目录，再选择文件/目录提取，或全量提取。
+
 中文桌面界面与命令行工具。选择客户端后，软件自动加载基础字典、扫描程序和包内资源引用、补充经哈希确认的名称，再调用 [hxsy-impact-server 原版解包工具](https://github.com/xingxingking/hxsy-impact-server/blob/ceb6f9f386b9f0d0639a92b74ac7e21280341ae4/src/tools/nfs_unpack.py) 完成提取。用户无需自己寻找字典。
 
 ## 功能
 
 - 不要求客户端具有 `FileListPC.txt`；直接扫描容器记录，按当前索引定位资源。
+- 目录树按需展开，大目录每批显示 500 项；选择文件夹时包含全部子文件，无需逐个展开。支持 Ctrl / Shift 多选与全量提取。
 - 附带 80,504 条已验证路径，每次解压前重新加载字典目录，自动读取新加入的字典。
 - 自动扫描 `game.bin` 等客户端程序、散文件和 NFS 中的配置、界面布局、场景、模型/动画引用，只将双哈希验证成功的名称写入累计字典。
 - 支持 JSON 名称字典、JSONL 提取清单、每行一个路径的 TXT、GameDataFileList 和文件列表 CSV。
@@ -24,9 +27,11 @@ python -X utf8 app.py gui
 ```
 
 1. 选择包含 `packageindex` 和 `nfs` 的客户端目录。
-2. 选择结果保存位置，软件自动添加一个新的时间戳子目录。
-3. 保持默认勾选“解压前自动搜名并补充字典”，无需手动导入。
-4. 点击“开始提取并校验”。软件先扫描并补充字典，再提取资源和回读校验。
+2. 保持默认勾选自动搜名，点击“1. 读取 NFS 目录”。软件自动加载/补充字典，并显示资源目录树。
+3. 展开目录，使用 Ctrl / Shift 选择文件或文件夹；选择目录包含所有子文件，包括未展开或尚未显示的条目。
+4. 选择新的结果保存位置，点击“2. 提取选中文件 / 目录”；如需全部资源，点击“全量提取”。两种提取都会自动回读校验。
+
+读取目录阶段只保存索引计划和名称字典，不写出解压资源文件。为查找原名线索，软件需要在内存中解压部分配置、布局、模型等内容。GUI 的计划保存在软件旁 `.local/plans/`，不混入提取结果。
 
 字典默认保存在程序旁的 `dictionaries`。每次任务开始都会重新扫描该目录及子目录；新增确认路径累计保存为 `dictionaries/cache/confirmed-paths.txt`。可在界面选择其他可写目录，软件会记住该位置。基础字典始终自动加载。
 
@@ -45,6 +50,10 @@ python -X utf8 app.py plan --source 'D:\Games\ASTA' --plan 'D:\Exports\ASTA-plan
 # 按已审核的计划提取，再单独校验
 python -X utf8 app.py extract --source 'D:\Games\ASTA' --plan 'D:\Exports\ASTA-plan' --output 'D:\Exports\ASTA-new'
 python -X utf8 app.py verify --output 'D:\Exports\ASTA-new'
+
+# 只提取计划中选定的资源哈希（可重复 --select），随后校验
+python -X utf8 app.py extract --source 'D:\Games\ASTA' --plan 'D:\Exports\ASTA-plan' --output 'D:\Exports\ASTA-selected' --select '0fb22acbc019528f'
+python -X utf8 app.py verify --output 'D:\Exports\ASTA-selected'
 ```
 
 `--dictionary-dir` 指定自动字典读写目录，`--names` 可重复添加额外字典。`--no-auto-discover` 可跳过耗时的程序/资源内容扫描，仍会自动加载现有字典。`run` 的计划目录自动为输出目录名加 `_plan`。`extract` 使用已有计划，不重新搜名，也不隐式执行回读；完整操作请用 `run`。
@@ -100,6 +109,7 @@ ASTA-new_plan/
 ```
 
 `unknown` 不表示解压失败。索引保存哈希而非可直接读取的完整文件名；缺少匹配的名称清单或引用时，软件不会编造名字。
+选择提取的 `summary.json` 中，`index_entries` 表示本次选择数量，`source_index_entries` 表示原客户端的总资源数；全量与选择提取都保留逐文件来源和 SHA-256。
 只提取当前 `packageindex` 的有效记录，不将包内历史记录混入结果。
 执行中断后保留部分输出和清单。此版本不提供续传或自动清理；重新执行时选择新目录。
 
@@ -117,7 +127,7 @@ ASTA-new_plan/
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-产物：`dist/NFSExtractor/NFSExtractor.exe`，整个 `NFSExtractor` 文件夹需要一起分发。
+产物：`dist/1.1.0/NFSExtractor/NFSExtractor.exe`，整个 `NFSExtractor` 文件夹需要一起分发。
 固定版本的 PyInstaller 只用于构建；源码版本只依赖 Python 标准库。上游原版文件及许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
 ## 开发检查

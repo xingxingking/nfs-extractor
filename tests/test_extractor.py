@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import core
+from inventory import Inventory
 
 
 class ExtractionTests(unittest.TestCase):
@@ -148,6 +149,32 @@ class ExtractionTests(unittest.TestCase):
         core.update_dictionary(directory,{'ui/old.dds'})
         core.update_dictionary(directory,{self.name})
         self.assertEqual(set((directory/'cache/confirmed-paths.txt').read_text().splitlines()),{'ui/old.dds',self.name})
+
+    def test_selected_extraction_only_writes_selected_resource(self):
+        self.build()
+        key=f'{core.nfs.path_key(self.name):016x}'
+        core.extract(self.source,self.plan,self.output,{key})
+        self.assertEqual((self.output/'named'/self.name).read_bytes(),self.payload)
+        self.assertFalse((self.output/'unknown').exists())
+        self.assertEqual(core.verify(self.output)['checked_files'],1)
+        summary=core.read_json(self.output/'summary.json')
+        self.assertEqual(summary['source_index_entries'],2)
+        self.assertEqual(summary['index_entries'],1)
+
+    def test_invalid_selection_does_not_create_result_directory(self):
+        self.build()
+        for selection in (set(),{'ffffffffffffffff'}):
+            with self.assertRaisesRegex(ValueError,'选择'):
+                core.extract(self.source,self.plan,self.output,selection)
+            self.assertFalse(self.output.exists())
+
+    def test_directory_selection_includes_unexpanded_children_without_duplicates(self):
+        self.build()
+        inventory=Inventory(self.plan)
+        key=f'{core.nfs.path_key(self.name):016x}'
+        self.assertEqual(inventory.selected_keys(['d:named/ui','k:'+key]),{key})
+        self.assertEqual(len(inventory.selected_keys(['d:','d:named','d:unknown'])),2)
+        self.assertEqual(inventory.counts['d:'],2)
 
 
 if __name__=='__main__':

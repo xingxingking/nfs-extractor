@@ -8,6 +8,8 @@ import json
 import re
 import struct
 import sys
+import shutil
+import zlib
 from uuid import uuid4
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -15,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'vendor/tools'))
 import nfs_unpack as nfs
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 UPSTREAM = 'ceb6f9f386b9f0d0639a92b74ac7e21280341ae4'
 
 
@@ -292,7 +294,51 @@ def check_source(source, plan):
             raise ValueError(f'源 NFS 已变化：{relative}')
 
 
-def extract(source, plan, output):
+def extract_selected(source,plan,output,selected):
+    """Use the same upstream reader/writer for a hash-selected subset."""
+    index=nfs.read_index(source/'packageindex')
+    fingerprint=nfs.digest(source/'packageindex')
+    rows=list(nfs.open_plan(plan,index,fingerprint))
+    wanted={str(value).lower() for value in selected}
+    if not wanted or not wanted.issubset({row['hash'] for row in rows}):
+        raise ValueError('请选择有效的资源；选择列表不能为空。')
+    rows=[row for row in rows if row['hash'] in wanted]
+    if sum(row['bytes'] for row in rows)>shutil.disk_usage(output.parent).free:
+        raise ValueError('输出磁盘剩余空间不足。')
+    output.mkdir()
+    groups=collections.defaultdict(list)
+    for row in rows:groups[row['container']].append(row)
+    completed=[]
+    directories=set()
+    with (output/'manifest.jsonl').open('x',encoding='utf-8') as log:
+        for container,entries in groups.items():
+            path=(source/container).resolve(strict=True)
+            if not path.is_relative_to(source):raise ValueError('资源容器越界。')
+            with path.open('rb') as stream:
+                size=path.stat().st_size
+                for original in sorted(entries,key=lambda row:row['offset']):
+                    row=dict(original)
+                    try:
+                        payload,compressed=nfs.read_resource(stream,row['offset'],int(row['hash'],16),row['bytes'],size)
+                        relative='named/'+row['virtual_path'] if row['virtual_path'] else 'unknown/'+row['hash'][:2]+'/'+row['hash']+nfs.known_extension(payload)
+                        nfs.save_payload(output/relative,payload,directories)
+                        row.update(status='extracted',compressed_bytes=compressed,output=relative,sha256=hashlib.sha256(payload).hexdigest())
+                    except (OSError,ValueError,zlib.error) as error:
+                        row.update(status='error',error=str(error))
+                    nfs.write_json_line(log,row)
+                    completed.append(row)
+                    if len(completed)%1000==0:print(f'选中项提取 {len(completed)}/{len(rows)}',flush=True)
+    counts=collections.Counter(row['status'] for row in completed)
+    counts.update(processed=len(rows),confirmed_names=sum(bool(row['virtual_path']) for row in rows),
+        unresolved_names=sum(not row['virtual_path'] for row in rows),
+        extracted_bytes=sum(row['bytes'] for row in completed if row['status']=='extracted'))
+    dump(output/'summary.json',dict(packageindex_sha256=fingerprint,index_entries=len(rows),
+        source_index_entries=len(index),selection='partial',uncompressed_bytes=sum(row['bytes'] for row in rows),counts=dict(counts)))
+    if counts['error']:raise ValueError('部分选中资源提取失败，请查看清单。')
+    print(f'已提取 {len(rows)} 个选中资源。',flush=True)
+
+
+def extract(source, plan, output, selected=None):
     source, plan, output = source.resolve(strict=True), plan.resolve(strict=True), output.resolve()
     disjoint(source,output)
     disjoint(plan,output)
@@ -300,7 +346,11 @@ def extract(source, plan, output):
         raise ValueError('输出目录已存在；本工具不覆盖或删除已有结果。')
     check_source(source,plan)
     output.parent.mkdir(parents=True,exist_ok=True)
-    code = nfs.unpack(source,output,None,[],False,inventory=plan)
+    if selected is None:
+        code = nfs.unpack(source,output,None,[],False,inventory=plan)
+    else:
+        extract_selected(source,plan,output,selected)
+        code=0
     check_source(source,plan)
     if code:
         raise ValueError('部分资源提取失败，请查看 manifest.jsonl。')
@@ -373,6 +423,8 @@ def main(argv=None):
             sub.add_argument('--source',type=Path,required=True)
         if command in ('plan','extract'):
             sub.add_argument('--plan',type=Path,required=True)
+        if command=='extract':
+            sub.add_argument('--select',action='append',help='仅提取指定的16位资源哈希，可重复；不指定则全量')
         if command != 'plan':
             sub.add_argument('--output',type=Path,required=True)
         if command in ('plan','run'):
@@ -383,7 +435,7 @@ def main(argv=None):
     args=parser.parse_args(argv)
     try:
         if args.command=='plan':build_plan(args.source,args.plan,args.names,args.recover or not args.no_auto_discover,args.dictionary_dir,not args.no_auto_discover)
-        elif args.command=='extract':extract(args.source,args.plan,args.output)
+        elif args.command=='extract':extract(args.source,args.plan,args.output,args.select)
         elif args.command=='verify':verify(args.output)
         else:run(args.source,args.output,args.names,args.recover or not args.no_auto_discover,args.dictionary_dir,not args.no_auto_discover)
         return 0

@@ -9,7 +9,7 @@ for stream in (sys.stdout, sys.stderr):
 
 if __name__ == '__main__':
     if len(sys.argv) == 1 or sys.argv[1:] == ['gui']:
-        from gui import launch
+        from directory_gui import launch
         launch()
     else:
         from core import main

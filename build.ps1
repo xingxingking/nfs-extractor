@@ -4,11 +4,12 @@ python -m venv .venv
 if ($LASTEXITCODE -ne 0) { throw 'Cannot create build environment' }
 & .\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
 if ($LASTEXITCODE -ne 0) { throw 'Cannot install build dependencies' }
-& .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --onedir --console --name NFSExtractor --paths vendor/tools app.py
+$version = (& .\.venv\Scripts\python.exe -c 'import core; print(core.VERSION)').Trim()
+$dist = Join-Path "dist\$version" 'NFSExtractor'
+& .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --onedir --console --name NFSExtractor --distpath "dist\$version" --workpath "build\$version" --paths vendor/tools app.py
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-Copy-Item -LiteralPath LICENSE,THIRD_PARTY.md,README.md -Destination dist\NFSExtractor
-New-Item -ItemType Directory -Path dist\NFSExtractor\vendor -Force | Out-Null
-Copy-Item -LiteralPath vendor\LICENSE -Destination dist\NFSExtractor\vendor\LICENSE
-New-Item -ItemType Directory -Path dist\NFSExtractor\dictionaries\builtin -Force | Out-Null
-Copy-Item -Path dictionaries\builtin\*.txt.gz -Destination dist\NFSExtractor\dictionaries\builtin
-Write-Host 'Built: dist\NFSExtractor\NFSExtractor.exe'
+Copy-Item -LiteralPath LICENSE,THIRD_PARTY.md,README.md -Destination $dist
+New-Item -ItemType Directory -Path "$dist\vendor","$dist\dictionaries\builtin" -Force | Out-Null
+Copy-Item -LiteralPath vendor\LICENSE -Destination "$dist\vendor\LICENSE"
+Copy-Item -Path dictionaries\builtin\*.txt.gz -Destination "$dist\dictionaries\builtin"
+Write-Host "Built: $dist\NFSExtractor.exe"
