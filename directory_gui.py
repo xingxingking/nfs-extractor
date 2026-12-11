@@ -9,7 +9,7 @@ from tkinter import filedialog,messagebox,ttk
 from tkinter.scrolledtext import ScrolledText
 from uuid import uuid4
 
-from core import VERSION,application_dir,build_plan,extract,verify,dictionary_inputs,read_json,dump
+from core import VERSION,application_dir,build_plan,extract,verify
 from inventory import Inventory
 
 
@@ -25,46 +25,33 @@ def launch():
     frame=ttk.Frame(root,padding=14)
     frame.pack(fill='both',expand=True)
     ttk.Label(frame,text='NFS 目录浏览与提取',font=('Microsoft YaHei UI',18,'bold')).pack(anchor='w')
-    ttk.Label(frame,text='先读取目录并自动补充字典，再选择文件/文件夹提取，或一次全量提取。').pack(anchor='w',pady=(4,12))
-    settings=application_dir()/'.local/settings.json'
-    try:configured=read_json(settings).get('dictionary_dir') if settings.is_file() else None
-    except (OSError,ValueError):configured=None
+    ttk.Label(frame,text='每次从当前客户端的清单、程序和包内资源引用恢复原始路径，再选择文件或目录提取。').pack(anchor='w',pady=(4,12))
     source=tk.StringVar()
     output=tk.StringVar()
-    dictionary=tk.StringVar(value=configured or str(application_dir()/'dictionaries'))
     grid=ttk.Frame(frame)
     grid.pack(fill='x')
     grid.columnconfigure(1,weight=1)
     controls=[]
-    for row,(label,variable) in enumerate([('客户端目录',source),('新的提取结果目录',output),('自动字典目录',dictionary)]):
+    manual_names = []
+    for row,(label,variable) in enumerate([('客户端目录或 packageindex',source),('新的提取结果目录',output)]):
         ttk.Label(grid,text=label).grid(row=row,column=0,sticky='w',padx=(0,8),pady=4)
         entry=ttk.Entry(grid,textvariable=variable)
         entry.grid(row=row,column=1,sticky='ew',pady=4)
         def browse(var=variable):
-            path=filedialog.askdirectory(title='选择保存位置' if var is output else '选择目录')
+            path=filedialog.askdirectory(title='选择保存位置' if var is output else '选择客户端目录')
             if path:
                 if var is output:path=str(Path(path)/('NFS提取_'+datetime.now().strftime('%Y%m%d_%H%M%S')))
                 var.set(path)
         button=ttk.Button(grid,text='浏览…',command=browse)
         button.grid(row=row,column=2,padx=(8,0))
         controls.extend((entry,button))
-    options=ttk.Frame(frame)
-    options.pack(fill='x',pady=8)
-    automatic=tk.BooleanVar(value=True)
-    check=ttk.Checkbutton(options,text='读取目录时自动搜名并补充字典（程序 + 包内资源引用）',variable=automatic)
-    check.pack(side='left')
-    controls.append(check)
-    extra=[]
-    extra_label=tk.StringVar(value='基础字典和新增缓存会自动加载')
-    def add_names():
-        for filename in filedialog.askopenfilenames(title='可选：添加其他名称字典',filetypes=[('名称字典','*.txt *.json *.jsonl *.csv *.gz')]):
-            path=Path(filename)
-            if path not in extra:extra.append(path)
-        extra_label.set(f'额外字典：{len(extra)} 份；基础字典和缓存自动加载')
-    add_button=ttk.Button(options,text='额外添加字典（可选）',command=add_names)
-    add_button.pack(side='right')
-    controls.append(add_button)
-    ttk.Label(frame,textvariable=extra_label).pack(anchor='w')
+    def browse_index():
+        path = filedialog.askopenfilename(title='选择 packageindex', filetypes=[('NFS 索引', 'packageindex')])
+        if path:
+            source.set(path)
+    index_button = ttk.Button(grid, text='选择索引…', command=browse_index)
+    index_button.grid(row=0, column=3)
+    controls.append(index_button)
     actions=ttk.Frame(frame)
     actions.pack(fill='x',pady=10)
     progress=ttk.Progressbar(frame,mode='indeterminate')
@@ -154,6 +141,7 @@ def launch():
     def start_worker(action):
         state['busy']=True
         enable()
+        progress.configure(mode='indeterminate', maximum=100, value=0)
         progress.start()
         def worker():
             try:
@@ -163,28 +151,39 @@ def launch():
             except Exception as error:messages.put(('error',str(error)))
         threading.Thread(target=worker,daemon=False).start()
 
+    def choose_name_lists():
+        paths = filedialog.askopenfilenames(
+            title='选择原始路径清单',
+            filetypes=[('名称清单', '*.txt *.txt.gz *.csv *.json *.jsonl'), ('全部文件', '*')],
+        )
+        if paths:
+            manual_names.extend(path for path in map(Path, paths) if path not in manual_names)
+            status.set(f'已添加 {len(manual_names)} 份名称清单。点击“读取 NFS 目录”重新核验。')
+
     def scan_clicked():
         if not source.get().strip():
-            messagebox.showerror('未选择客户端','请选择含 packageindex 和 nfs 的客户端目录。')
+            messagebox.showerror('未选择客户端','请选择客户端目录或其中的 packageindex 文件。')
             return
         src=Path(source.get()).resolve()
-        cache=Path(dictionary.get()).resolve()
-        expand=automatic.get()
-        manual=list(extra)
         plan=application_dir()/'.local/plans'/('scan-'+datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+uuid4().hex[:8])
-        try:
-            settings.parent.mkdir(parents=True,exist_ok=True)
-            dump(settings,dict(dictionary_dir=str(cache)))
-        except OSError:pass
         state.update(inventory=None,plan=None,source=None)
         tree.delete(*tree.get_children())
         pages.clear()
         more.clear()
-        status.set('正在读取 NFS 目录、自动加载字典并查找新名称；尚不写出资源文件。')
+        status.set('正在读取 NFS 目录并从当前客户端恢复原始路径…')
+        dictionaries = list(manual_names)
         def scan_action():
-            summary=build_plan(src,plan,manual,expand,cache,expand)
+            summary=build_plan(
+                src,plan,dictionaries,client_only=True,
+                progress=lambda *update: messages.put(('progress',update)),
+            )
+            messages.put(('progress',('构建目录树',0,0)))
             return 'inventory',dict(inventory=Inventory(plan),plan=plan,source=src,summary=summary)
         start_worker(scan_action)
+
+    dictionary_button = ttk.Button(actions, text='添加字典…', command=choose_name_lists)
+    dictionary_button.pack(side='right')
+    controls.append(dictionary_button)
 
     def extract_clicked(all_files):
         if state['inventory'] is None:return
@@ -218,6 +217,18 @@ def launch():
         try:
             while True:
                 kind,value=messages.get_nowait()
+                if kind=='progress':
+                    stage, done, total = value
+                    if total:
+                        progress.stop()
+                        progress.configure(mode='determinate', maximum=total, value=done)
+                        status.set(f'{stage}  {done:,} / {total:,}  ({done/total:.0%})')
+                    else:
+                        if progress.cget('mode') != 'indeterminate':
+                            progress.configure(mode='indeterminate', value=0)
+                            progress.start()
+                        status.set(stage + '…')
+                    continue
                 if kind=='log':
                     log.configure(state='normal')
                     log.insert('end',value)
@@ -226,6 +237,8 @@ def launch():
                     continue
                 state['busy']=False
                 progress.stop()
+                progress.configure(mode='determinate', maximum=100,
+                                   value=0 if kind=='error' else 100)
                 if kind=='inventory':
                     state.update({key:value[key] for key in ('inventory','plan','source')})
                     inventory=state['inventory']

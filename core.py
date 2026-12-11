@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'vendor/tools'))
 import nfs_unpack as nfs
 
-VERSION = '1.1.0'
+VERSION = '2.41.0'
 UPSTREAM = 'ceb6f9f386b9f0d0639a92b74ac7e21280341ae4'
 
 
@@ -45,10 +45,14 @@ def update_dictionary(directory, confirmed):
     if not cache.resolve().is_relative_to(root):
         raise ValueError('字典缓存路径指向目录外部。')
     paths=set(confirmed)
+    previous=set()
     if cache.is_file():
         for candidate,_ in candidates(cache):
-            try:paths.add(nfs.virtual_path(candidate).lower())
+            try:previous.add(nfs.virtual_path(candidate).lower())
             except ValueError:continue
+    paths.update(previous)
+    if paths == previous:
+        return
     temporary=cache.with_name('confirmed-paths.'+uuid4().hex+'.tmp')
     temporary.write_text('\n'.join(sorted(paths))+'\n',encoding='utf-8')
     temporary.replace(cache)
@@ -68,14 +72,27 @@ def disjoint(source, target):
         raise ValueError('客户端与输出/计划目录必须互不包含。')
 
 
-def scan(source):
+def client_directory(source):
+    """Accept either the client directory or its packageindex file."""
+    path = source.resolve(strict=True)
+    if path.is_dir():
+        return path
+    if source.name.lower() == 'packageindex' and path == (source.parent.resolve() / 'packageindex').resolve():
+        return source.parent.resolve()
+    raise ValueError('请选择客户端目录或其中的 packageindex 文件。')
+
+
+def scan(source, progress=None):
     """Locate current index records without depending on FileListPC.txt."""
+    source = client_directory(source)
     index_hash = nfs.digest(source / 'packageindex')
     index = nfs.read_index(source / 'packageindex')
     if not index:
         raise ValueError('packageindex 没有资源。')
     containers = sorted(p for p in (source / 'nfs').glob('*/*') if p.is_file())
     locations, stamps, physical = {}, {}, 0
+    if progress:
+        progress('扫描 NFS 包', 0, len(containers))
     for number, path in enumerate(containers, 1):
         relative = path.relative_to(source).as_posix()
         if not nfs.CONTAINER.fullmatch(relative) or not path.resolve().is_relative_to(source):
@@ -104,6 +121,8 @@ def scan(source):
         after = path.stat()
         if [after.st_size, after.st_mtime_ns] != stamps[relative]:
             raise ValueError(f'扫描期间文件变化：{relative}')
+        if progress and (number % 25 == 0 or number == len(containers)):
+            progress('扫描 NFS 包', number, len(containers))
         if number % 500 == 0:
             print(f'扫描 {number}/{len(containers)} 个包；定位 {len(locations)}/{len(index)} 个资源', flush=True)
     if locations.keys() != index.keys():
@@ -161,7 +180,6 @@ class Names:
         self.index, self.locations = index, locations
         self.found, self.paths = {}, set()
         self.filenames, self.dirs = set(), {''}
-        self.reverse = None
 
     def offer(self, candidate, origin, expected=None):
         candidate = candidate.strip().replace('\\','/').lower()
@@ -190,68 +208,97 @@ class Names:
         self.found[key] = (candidate, origin)
         self.paths.add(candidate)
 
-    def prepare(self):
-        self.reverse = collections.defaultdict(list)
-        inverse, mask = pow(16777619,-1,1<<64), (1<<64)-1
-        dirs = self.dirs | {d+'/translate' if d else 'translate' for d in self.dirs}
-        if (len(self.index)-len(self.found))*len(dirs) > 10_000_000:
-            print('跨目录候选搜索范围较大；保留直接路径匹配结果，跳过本轮跨目录扩展。',flush=True)
-            return False
-        for key in self.index.keys()-self.found.keys():
-            for directory in dirs:
-                value = key
-                for byte in reversed(directory.encode('ascii')):
-                    value = ((value^byte)*inverse)&mask
-                self.reverse[value].append((key, directory))
-        return True
+    def match_filenames(self, candidates, origin, *, directories=None):
+        """Match candidates only against unresolved keys in the same container."""
+        pending = collections.defaultdict(list)
+        for key in self.index.keys() - self.found.keys():
+            pending[self.locations[key].rsplit('/', 1)[-1]].append(key)
+        by_group = collections.defaultdict(dict)
+        for name in candidates:
+            if name.isascii():
+                bucket = f'{nfs.name_hash(name[:4], 32):08x}'
+                if bucket in pending:
+                    by_group[bucket].setdefault(nfs.name_hash(name), set()).add(name)
 
-    def filename(self, name, origin):
-        try:
-            matches = self.reverse.get(nfs.name_hash(name.lower()), ())
-        except UnicodeError:
-            return
-        for _, directory in matches:
-            self.offer((directory+'/'+name).lstrip('/'), origin)
+        if directories is None:
+            directories = self.dirs | {f'{d}/translate' if d else 'translate' for d in self.dirs}
+        suffixes = [(directory, directory.encode('ascii')) for directory in sorted(directories)]
+        inverse, mask = pow(16777619, -1, 1 << 64), (1 << 64) - 1
+        for bucket, filenames in by_group.items():
+            keys = pending[bucket]
+            if len(keys) <= len(filenames):
+                for key in keys:
+                    for directory, suffix in suffixes:
+                        value = key
+                        for byte in reversed(suffix):
+                            value = ((value ^ byte) * inverse) & mask
+                        for name in filenames.get(value, ()):
+                            self.offer(f'{directory}/{name}'.lstrip('/'), origin)
+            else:
+                targets = set(keys)
+                for hashed_name, spellings in filenames.items():
+                    for directory, suffix in suffixes:
+                        value = hashed_name
+                        for byte in suffix:
+                            value = ((value * 16777619) & mask) ^ byte
+                        if value in targets:
+                            for name in spellings:
+                                self.offer(f'{directory}/{name}'.lstrip('/'), origin)
 
     def expand(self):
-        if not self.prepare():return
-        for name in sorted(self.filenames):
-            for base in {name, re.sub(r'^(?:11p|12p)_?', '', name)}:
-                for language in ('', 'en_', 'jp_'):
-                    self.filename(language+base, 'filename-family')
+        candidates = {
+            language + base
+            for name in self.filenames
+            for base in (name, re.sub(r'^(?:11p|12p)_?', '', name))
+            for language in ('', 'en_', 'jp_')
+        }
+        self.match_filenames(candidates, 'filename-family')
         # ASTA localized E screenshots include five-digit indices.
-        for number in range(1001):
-            for language in ('en_', 'jp_'):
-                for width in (0,2,3,4,5):
-                    self.filename(language+'e'+str(number).zfill(width)+'.dds', 'localized-e-family')
+        self.match_filenames(
+            (f'{language}e{number:0{width}d}.dds'
+             for number in range(1001)
+             for language in ('en_', 'jp_')
+             for width in (0, 2, 3, 4, 5)),
+            'localized-e-family',
+        )
 
 
-def build_plan(source, plan, dictionaries, recover=False, dictionary_dir=None, auto_mine=False):
-    source, plan = source.resolve(strict=True), plan.resolve()
+def build_plan(source, plan, dictionaries, recover=False, dictionary_dir=None, auto_mine=False, *, progress=None, client_only=False):
+    source, plan = client_directory(source), plan.resolve()
     disjoint(source, plan)
-    if dictionary_dir is not None:
+    if dictionary_dir is not None and not client_only:
         disjoint(source,dictionary_dir.resolve())
         disjoint(plan,dictionary_dir.resolve())
     if plan.exists():
         raise ValueError('计划目录已存在，请选择新目录。')
-    index, locations, metadata = scan(source)
+    index, locations, metadata = scan(source, progress)
     names = Names(index, locations)
-    inputs = dictionary_inputs(dictionaries,dictionary_dir)
+    inputs = dictionary_inputs(dictionaries, None if client_only else dictionary_dir)
+    if client_only:
+        recover = auto_mine = True
+        print('名称来源：当前游戏客户端，每次重新扫描。', flush=True)
     inputs += [p for p in sorted(source.glob('*FileList*.txt')) if p not in inputs]
     fingerprints = []
-    for dictionary in inputs:
+    if progress:
+        progress('加载名称字典', 0, len(inputs))
+    for number, dictionary in enumerate(inputs, 1):
         dictionary = dictionary.resolve(strict=True)
         for candidate, expected in candidates(dictionary):
             names.offer(candidate, dictionary.name, expected)
         fingerprints.append(dict(file=dictionary.name, sha256=nfs.digest(dictionary)))
+        if progress:
+            progress('加载名称字典', number, len(inputs))
         print(f'读取 {dictionary.name}；已确认 {len(names.found)}/{len(index)} 个名称', flush=True)
     if recover:
+        if progress:
+            progress('检查跨目录名称候选', 0, 0)
         names.expand()
     mining=None
     if auto_mine:
         from automatic_names import discover
-        mining=discover(source,index,locations,names)
-        names.expand()
+        mining=discover(source,index,locations,names,progress)
+    if progress:
+        progress('生成资源目录', 0, 0)
     check_hash=nfs.digest(source/'packageindex')
     if check_hash != metadata['packageindex_sha256']:
         raise ValueError('名称扫描期间 packageindex 发生变化。')
@@ -262,6 +309,8 @@ def build_plan(source, plan, dictionaries, recover=False, dictionary_dir=None, a
             container=locations[key], offset=offset, bytes=size,
             index_checksum_raw=f'{checksum:08x}', index_stamp_raw=f'{stamp:08x}'))
     metadata.update(version=VERSION, upstream_commit=UPSTREAM, index_entries=len(index),
+        name_source_mode=("client-and-manual-dictionaries" if dictionaries else "client-only")
+        if client_only else "dictionaries-and-client",
         confirmed_names=len(names.found), unresolved_names=len(index)-len(names.found),
         uncompressed_bytes=sum(r[1] for r in index.values()), dictionaries=fingerprints)
     metadata['automatic_name_discovery']=mining
@@ -274,7 +323,7 @@ def build_plan(source, plan, dictionaries, recover=False, dictionary_dir=None, a
     dump(plan/'unresolved-names.json',[row for row in rows if row['virtual_path'] is None])
     if mining is not None:
         dump(plan/'automatic-name-evidence.json',mining)
-    if dictionary_dir is not None:
+    if dictionary_dir is not None and not client_only:
         disjoint(source,dictionary_dir.resolve())
         update_dictionary(dictionary_dir,names.paths)
     print(f'计划完成：{len(index)} 个资源，{len(names.found)} 个名称已确认，{len(index)-len(names.found)} 个未确认。',flush=True)
@@ -339,7 +388,7 @@ def extract_selected(source,plan,output,selected):
 
 
 def extract(source, plan, output, selected=None):
-    source, plan, output = source.resolve(strict=True), plan.resolve(strict=True), output.resolve()
+    source, plan, output = client_directory(source), plan.resolve(strict=True), output.resolve()
     disjoint(source,output)
     disjoint(plan,output)
     if output.exists():
@@ -400,13 +449,13 @@ def verify(output, workers=8):
     return result
 
 
-def run(source,output,dictionaries,recover=True,dictionary_dir=None,auto_mine=True):
-    source,output = source.resolve(strict=True),output.resolve()
+def run(source,output,dictionaries,recover=True,dictionary_dir=None,auto_mine=True, *, client_only=False):
+    source,output = client_directory(source),output.resolve()
     disjoint(source,output)
     plan = output.with_name(output.name+'_plan')
     if output.exists() or plan.exists():
         raise ValueError('输出或计划目录已存在；请选择新目录。')
-    build_plan(source,plan,dictionaries,recover,dictionary_dir,auto_mine)
+    build_plan(source,plan,dictionaries,recover,dictionary_dir,auto_mine,client_only=client_only)
     extract(source,plan,output)
     verify(output)
     check_source(source,plan)
@@ -420,7 +469,7 @@ def main(argv=None):
     for command in ('plan','extract','run','verify'):
         sub=commands.add_parser(command)
         if command != 'verify':
-            sub.add_argument('--source',type=Path,required=True)
+            sub.add_argument('--source',type=Path,required=True,help='客户端目录或其中的 packageindex 文件')
         if command in ('plan','extract'):
             sub.add_argument('--plan',type=Path,required=True)
         if command=='extract':
@@ -428,16 +477,13 @@ def main(argv=None):
         if command != 'plan':
             sub.add_argument('--output',type=Path,required=True)
         if command in ('plan','run'):
-            sub.add_argument('--names',type=Path,action='append',default=[])
-            sub.add_argument('--recover',action='store_true',help='扩展本地化目录和文件名候选，全部经过双哈希验证')
-            sub.add_argument('--dictionary-dir',type=Path,default=application_dir()/'dictionaries',help='每次自动读取并保存新增确认路径的字典目录')
-            sub.add_argument('--no-auto-discover',action='store_true',help='关闭客户端内容自动搜名，仍会加载现有字典')
+            sub.add_argument('--names', type=Path, action='append', default=[], help='附加路径字典，可重复指定')
     args=parser.parse_args(argv)
     try:
-        if args.command=='plan':build_plan(args.source,args.plan,args.names,args.recover or not args.no_auto_discover,args.dictionary_dir,not args.no_auto_discover)
+        if args.command=='plan':build_plan(args.source,args.plan,args.names,client_only=True)
         elif args.command=='extract':extract(args.source,args.plan,args.output,args.select)
         elif args.command=='verify':verify(args.output)
-        else:run(args.source,args.output,args.names,args.recover or not args.no_auto_discover,args.dictionary_dir,not args.no_auto_discover)
+        else:run(args.source,args.output,args.names,client_only=True)
         return 0
     except (OSError,ValueError,KeyError,TypeError) as error:
         print(f'失败：{error}',file=sys.stderr,flush=True)

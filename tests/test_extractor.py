@@ -5,6 +5,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 from pathlib import Path
 
@@ -54,6 +55,20 @@ class ExtractionTests(unittest.TestCase):
     def build(self):
         return core.build_plan(self.source,self.plan,[self.dictionary])
 
+    def test_client_only_recovers_aura_after_outline(self):
+        self.source = self.root / 'texture-client'
+        self.source.mkdir()
+        outline = 'effect/texture/outlinered.dds'
+        aura = 'effect/texture/aura_bloodlust.dds'
+        header = b'DDS |\x00\x00\x00\x07\x10\n\x00\x80\x00\x00\x00\x80\x00\x00\x00'
+        self.make_source([(outline, header + b'outline', True), (aura, header + b'aura', True)])
+
+        summary = core.build_plan(self.source, self.plan, [], client_only=True)
+
+        self.assertEqual(summary['confirmed_names'], 2)
+        paths = (self.plan / 'confirmed-paths.txt').read_text(encoding='utf-8').splitlines()
+        self.assertCountEqual(paths, [outline, aura])
+
     def test_scan_exact_alignment_and_historical_records(self):
         summary=self.build()
         self.assertEqual(summary['index_entries'],2)
@@ -63,6 +78,24 @@ class ExtractionTests(unittest.TestCase):
         core.extract(self.source,self.plan,self.output)
         self.assertEqual((self.output/'named'/self.name).read_bytes(),self.payload)
         self.assertEqual(core.verify(self.output)['checked_files'],2)
+
+    def test_full_extraction_from_packageindex_path(self):
+        index = self.source / 'packageindex'
+        app = self.root / 'app'
+        bundled = app / 'dictionaries' / 'builtin' / 'paths.txt'
+        bundled.parent.mkdir(parents=True)
+        bundled.write_text(self.name + '\n', encoding='utf-8')
+        with patch.object(core, 'application_dir', return_value=app):
+            self.assertEqual(core.main(['run', '--source', str(index), '--output', str(self.output)]), 0)
+            self.assertEqual(core.main(['plan', '--source', str(index), '--plan', str(self.plan),
+                                        '--names', str(self.dictionary)]), 0)
+        default_plan = self.output.with_name(self.output.name + '_plan')
+        self.assertEqual(core.read_json(default_plan / 'summary.json')['confirmed_names'], 0)
+        self.assertEqual(core.read_json(self.plan / 'summary.json')['confirmed_names'], 1)
+        self.assertFalse((app / 'dictionaries' / 'cache').exists())
+        report = core.read_json(self.output / 'readback-verification.json')
+        self.assertEqual(report['checked_files'], 2)
+        self.assertTrue(report['success'])
 
     def test_tampering_detected_even_with_equal_size(self):
         self.build()
@@ -129,13 +162,66 @@ class ExtractionTests(unittest.TestCase):
         self.source=source
         first='data/test_config.ini'
         second='ui/test_added.dds'
-        self.make_source([(first,b'texture='+second.encode(),True),(second,b'DDS auto resource',True)])
-        (source/'game.bin').write_bytes(b'program\0'+first.encode()+b'\0')
+        third='ui/dungeon/test_texture.dds'
+        fourth='ui/dungeon/poster_007_cn.dds'
+        numbered='ui/dungeon/test_010.dds'
+        sibling='ui/dungeon/test_011.dds'
+        tile='map/model/s10502/dark/17darkmap.dds'
+        area='map/model/s131/s131.area'
+        map_part='map/sknodemap/s10502.pgp'
+        translation_source='data/db/c_example.ini'
+        translation='data/db/t_example_cn.ini'
+        movie='cutscene/newmapdecoration00008.txt'
+        base_material='ui/dungeon/merc01_nrm.dds'
+        variant='ui/dungeon/merc01_normal.dds'
+        panel='ui/panel/panel0000.dds'
+        team_panel='ui/panel/panel0000-team.dds'
+        data_table='data/db/c_raretable.ini'
+        terrain_texture='map/texture/shore01.dds'
+        terrain_alias='map/model/texture/shore01.dds'
+        terrain_local='map/model/s131/dds/shore01.dds'
+        compound_table='data/db/c_exampleenchant.ini'
+        compound_translation='data/db/t_exampleenchant_cn.ini'
+        font='uidata/fonts/f001-9.font'
+        font_cache='uidata/temp/f001-9_576_576.cache'
+        scene='cutscene/createcharacternew0_17.txt'
+        scene_variant='cutscene/createcharacternew0_17_1.txt'
+        extensionless_scene='cutscene/skillcutscene53501'
+        animation='biology/animation/m042_idle.kf'
+        animation_sequence='biology/animation/m042_mattack01.kf'
+        reference=b'texture='+second.encode()+b'\0texture=test_texture.dds\0texture=test_010.dds\0texture=merc01_nrm.dds'
+        self.make_source([(first,reference,True),(second,b'DDS auto resource',True),
+                          (third,b'DDS directory evidence',True),(fourth,b'DDS format evidence',True),
+                          (numbered,b'DDS numbered evidence',True),(sibling,b'DDS numbered sibling',True),
+                          (tile,b'DDS terrain tile',True),(area,b'[globe_data],\r\nS131.fsm,0,0,V8,S10502.smp,',True),
+                          (map_part,b'PathMapVer0001',True),(translation_source,b'table',True),
+                          (translation,b'translated table',True),(movie,b'[CutScene]',True),
+                          (base_material,b'DDS material source',True),(variant,b'DDS derived variant',True),
+                          (panel,b'DDS panel source',True),(team_panel,b'DDS team panel',True),
+                          (data_table,b'table',True),(terrain_texture,b'DDS shoreline',True),
+                          (terrain_alias,b'DDS shoreline',True),(terrain_local,b'DDS shoreline',True),(compound_table,b'table',True),
+                          (compound_translation,b't translated table',True),(font,b'font config',True),
+                          (font_cache,b'FONT cached metrics',True),(scene,b'[CutScene]',True),
+                          (scene_variant,b'[CutScene] variant',True),
+                          (extensionless_scene,b'[CutScene] skill example',True),
+                          (animation,b'Gamebryo File Format\0Idle',True),
+                          (animation_sequence,b'Gamebryo File Format\0mattack01\0',True)])
+        (source/'game.bin').write_bytes(b'program\0'+first.encode()+b'\0.\\ui\\dungeon\\\0')
+        with (source/'game.bin').open('ab') as program:
+            program.write(b'poster_%03hd_%s.dds\0.\\map\\model\\%s.ini\0')
+            program.write(b'data/db/c_example.ini\0.\\cutscene\\\0NewMapDecoration%05d\0')
+            program.write(b'ui/panel/panel0000.dds\0ClientRaretableConfig\0map/texture/shore01.dds\0uidata/fonts/f001-9.font\0cutscene/createcharacternew0_17.txt\0biology/animation/m042_idle.kf\0')
+        (source/'GameDataTranslateFileList_cn.txt').write_text('0\n',encoding='utf-8')
         cache=self.root/'dictionaries'
         summary=core.build_plan(source,self.plan,[],True,cache,True)
-        self.assertEqual(summary['confirmed_names'],2)
-        self.assertEqual(set((cache/'cache/confirmed-paths.txt').read_text().splitlines()),{first,second})
-        self.assertEqual(len(core.read_json(self.plan/'automatic-name-evidence.json')['confirmed_additions']),2)
+        self.assertEqual(summary['confirmed_names'],29)
+        self.assertEqual(set((cache/'cache/confirmed-paths.txt').read_text().splitlines()),{first,second,third,fourth,numbered,sibling,tile,area,map_part,translation_source,translation,movie,base_material,variant,panel,team_panel,data_table,terrain_texture,terrain_alias,terrain_local,compound_table,compound_translation,font,font_cache,scene,scene_variant,extensionless_scene,animation,animation_sequence})
+        evidence = core.read_json(self.plan/'automatic-name-evidence.json')['confirmed_additions']
+        recovered = {entry['path']: entry['source'] for entry in evidence.values()}
+        self.assertEqual(recovered[font_cache], 'client-font-cache-dimensions')
+        self.assertEqual(recovered[scene_variant], 'client-cutscene-number-variant')
+        self.assertEqual(recovered[extensionless_scene], 'client-extensionless-cutscene')
+        self.assertEqual(recovered[animation_sequence], 'client-model-sequence-name')
 
     def test_new_dictionary_is_detected_on_next_run(self):
         directory=self.root/'dictionaries'
